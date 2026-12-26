@@ -1,0 +1,705 @@
+---
+title: "SPP1-high vs SPP1-low Microglia (ALS spinal cord): DEGs, GO/KEGG enrichment and selected genes"
+author: "Jianing"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    code_folding: hide
+    fig_width: 9
+    fig_height: 6
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo      = TRUE,
+  warning   = FALSE,
+  message   = FALSE,
+  fig.align = "center"
+)
+```
+
+Downstream analysis of SPP1-high vs SPP1-low microglia from snRNA-seq: volcano plots, overlap of
+ALS and control DEGs (Venn), GO/KEGG over-representation analysis (ORA) of the ALS DEGs, and
+expression of selected genes.
+
+Input (place in the same folder as this file):
+
+* ALS: `highSPP1_vs_lowSPP1_microglia_quarter_ALS.csv`
+* Control (CTL): `highSPP1_vs_lowSPP1_microglia_quarter_control.csv`
+
+Both are Seurat `FindMarkers()` output with `ident.1` = SPP1-high, so **positive log2FC = higher in
+SPP1-high microglia**; `pct.1` = fraction of SPP1-high cells expressing the gene, `pct.2` = same
+for SPP1-low. All results are written to `out_dir`. KEGG data are downloaded when the analysis is
+run (internet needed), so KEGG results can differ slightly between KEGG releases.
+
+# 0. Libraries and parameters
+
+```{r libraries}
+library(dplyr)
+library(ggplot2)
+library(ggrepel)
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(enrichplot)
+library(patchwork)
+library(knitr)
+
+# ── Parameters (change here only) ─────────────────────────────────────────────
+DEG_FILE    <- "highSPP1_vs_lowSPP1_microglia_quarter_ALS.csv"       # ALS
+CTL_FILE    <- "highSPP1_vs_lowSPP1_microglia_quarter_control.csv"   # CTL (volcano + Venn)
+FC_THRESH   <- 0.5    # |log2FC| cut-off for DEGs
+PADJ_THRESH <- 0.05   # adjusted p cut-off for DEGs
+ENRICH_PADJ <- 0.1    # adjusted p cut-off for enriched terms (GO and KEGG)
+ORA_PLOT_BACKGROUND <- "genome"   # ORA is run with both universes; this one is plotted.
+                                  # "tested" = genes in DEG table, "genome" = all annotated genes
+N_SHOW      <- 10     # terms shown in dot plots
+FORCE_RERUN <- FALSE  # TRUE = ignore saved GO/KEGG results (out_dir/*_cache_*.rds) and recompute
+PREFIX      <- "261122ALS_Spp1HvsL"
+
+out_dir <- "results_261122"
+SENS_DIR <- "sensitivity_test"   # subfolder of out_dir for the bg-tested ORA tables (not used in the figures)
+dir.create(file.path(out_dir, SENS_DIR), showWarnings = FALSE, recursive = TRUE)
+
+save_tiff <- function(plot, filename, width = 8, height = 5.5, dpi = 300) {
+  ggsave(file.path(out_dir, filename), plot = plot, device = "tiff",
+         width = width, height = height, units = "in", dpi = dpi, compression = "lzw")
+}
+save_csv <- function(df, filename) {
+  write.csv(df, file.path(out_dir, filename), row.names = FALSE)
+}
+# Checkpoint for slow steps: `expr` is only evaluated if no saved result exists for the same `key`
+# (the inputs: gene lists, background, thresholds); otherwise the saved result is loaded.
+# A result is only saved if valid(result) is TRUE (e.g. KEGG download did not fail).
+cached <- function(name, key, expr, valid = function(v) TRUE) {
+  f <- file.path(out_dir, paste0(PREFIX, "_cache_", name, ".rds"))
+  if (!FORCE_RERUN && file.exists(f)) {
+    saved <- readRDS(f)
+    if (identical(saved$key, key)) {
+      message("Loaded saved ", name, " results (", format(file.mtime(f), "%Y-%m-%d %H:%M"), ")")
+      return(saved$value)
+    }
+    message(name, ": inputs changed, recomputing")
+  }
+  value <- expr
+  if (valid(value)) saveRDS(list(key = key, value = value), f)
+  else message(name, ": result incomplete, not saved")
+  value
+}
+small_theme <- theme(
+  axis.text    = element_text(size = 8),
+  axis.text.x  = element_text(size = 8),   # enrichplot sets x/y text explicitly,
+  axis.text.y  = element_text(size = 8),   # so override them too
+  axis.title   = element_text(size = 9),
+  plot.title   = element_text(size = 11, face = "bold"),
+  legend.text  = element_text(size = 8),
+  legend.title = element_text(size = 8)
+)
+set.seed(261012)
+```
+
+# 1. Load DEG table
+
+```{r load-data}
+annotate_deg <- function(d) d %>%
+  mutate(
+    neg_log10_padj = -log10(pmax(p_val_adj, 1e-300)),
+    category = case_when(
+      avg_log2FC >  FC_THRESH & p_val_adj < PADJ_THRESH ~ "Up",
+      avg_log2FC < -FC_THRESH & p_val_adj < PADJ_THRESH ~ "Down",
+      TRUE                                               ~ "NS"
+    )
+  )
+deg     <- annotate_deg(read.csv(DEG_FILE, stringsAsFactors = FALSE, row.names = 1))
+deg_ctl <- annotate_deg(read.csv(CTL_FILE, stringsAsFactors = FALSE, row.names = 1))
+
+cat("Genes in table: ALS", nrow(deg), "| CTL", nrow(deg_ctl), "\n")
+cat("Smallest |log2FC| in ALS table:", round(min(abs(deg$avg_log2FC)), 3),
+    "(FindMarkers pre-filtered genes by logfc.threshold / min.pct)\n")
+
+# DEG counts (padj < PADJ_THRESH) at two |log2FC| thresholds
+sapply(list(ALS = deg, CTL = deg_ctl), function(d)
+  sapply(c(`0.5` = 0.5, `1` = 1), function(f)
+    c(Up   = sum(d$avg_log2FC >  f & d$p_val_adj < PADJ_THRESH),
+      Down = sum(d$avg_log2FC < -f & d$p_val_adj < PADJ_THRESH)))) %>%
+  as.data.frame() %>% mutate(threshold = rep(c("|log2FC| > 0.5", "|log2FC| > 1"), each = 2),
+                             direction = rep(c("Up", "Down"), 2), .before = 1) %>%
+  kable(row.names = FALSE)
+
+save_csv(deg,     paste0(PREFIX, "_DEG_annotated.csv"))
+save_csv(deg_ctl, paste0(PREFIX, "_DEG_CTL_annotated.csv"))
+```
+
+# 2. Volcano plot
+
+Labels: top 10 up and top 10 down DEGs by log2FC, plus a few genes discussed in the text
+(`VOLCANO_EXTRA`). Both panels share the same axes so ALS and CTL can be compared directly.
+
+```{r volcano, fig.width=13, fig.height=6.5}
+VOLCANO_EXTRA <- c("SPP1", "IL1B", "C3", "HLA-DRA", "CIITA")
+VOLCANO_YCAP  <- 60   # -log10(padj) above this is drawn at the cap as a triangle (SPP1 ~200-260)
+col_map <- c(Up = "#D73027", Down = "#4575B4", NS = "grey75")
+x_lim_v <- range(c(deg$avg_log2FC, deg_ctl$avg_log2FC))
+y_lim_v <- c(0, VOLCANO_YCAP * 1.03)
+
+volcano <- function(d, title) {
+  d <- d %>% mutate(capped = neg_log10_padj > VOLCANO_YCAP,
+                    neg_log10_padj = pmin(neg_log10_padj, VOLCANO_YCAP))
+  lab <- bind_rows(
+    d %>% filter(category == "Up")   %>% slice_max(avg_log2FC, n = 10),
+    d %>% filter(category == "Down") %>% slice_min(avg_log2FC, n = 10),
+    d %>% filter(gene %in% VOLCANO_EXTRA)
+  ) %>% distinct(gene, .keep_all = TRUE)
+  ggplot(d, aes(avg_log2FC, neg_log10_padj, colour = category)) +
+    geom_point(aes(shape = capped), alpha = 0.6, size = 1.2) +
+    scale_shape_manual(values = c(`FALSE` = 16, `TRUE` = 17), guide = "none") +
+    geom_text_repel(data = lab, aes(label = gene), size = 2.8, max.overlaps = 40,
+                    segment.size = 0.3, fontface = "italic", colour = "black") +
+    geom_vline(xintercept = c(-FC_THRESH, FC_THRESH), linetype = "dashed", colour = "grey40") +
+    geom_hline(yintercept = -log10(PADJ_THRESH), linetype = "dashed", colour = "grey40") +
+    scale_colour_manual(values = col_map, breaks = c("Up", "Down", "NS"), labels = c(
+      Up   = paste0("Up (n = ",   sum(d$category == "Up"),   ")"),
+      Down = paste0("Down (n = ", sum(d$category == "Down"), ")"),
+      NS   = paste0("NS (n = ",   sum(d$category == "NS"),   ")"))) +
+    coord_cartesian(xlim = x_lim_v, ylim = y_lim_v) +
+    labs(title = title,
+         subtitle = paste0("|log2FC| > ", FC_THRESH, ", padj < ", PADJ_THRESH,
+                           "; triangles = -log10(padj) capped at ", VOLCANO_YCAP),
+         x = expression(log[2]~"fold change (SPP1-high / SPP1-low)"),
+         y = expression(-log[10]~"adjusted p"), colour = NULL) +
+    theme_classic(base_size = 12) +
+    theme(plot.title = element_text(face = "bold"), legend.position = c(0.02, 0.98),
+          legend.justification = c(0, 1), legend.background = element_blank())
+}
+p_volcano <- volcano(deg_ctl, "SPP1-high vs SPP1-low microglia (CTL)") |
+             volcano(deg,     "SPP1-high vs SPP1-low microglia (ALS)")
+p_volcano
+save_tiff(p_volcano, paste0(PREFIX, "_volcano_CTL_ALS.tiff"), width = 13, height = 6.5)
+```
+
+## 2.1 Overlap of DEGs between ALS and control microglia (Venn)
+
+Same SPP1-high vs SPP1-low contrast run in control microglia (`CTL_FILE`), same cut-offs
+(|log2FC| > `FC_THRESH`, padj < `PADJ_THRESH`). Percentages are of the union of both lists.
+The ALS and CTL comparisons can differ in statistical power, so ALS-only DEGs are not necessarily
+disease-specific.
+
+```{r venn, fig.width=4, fig.height=6.5}
+sig_genes <- function(d, sign) d$gene[d$p_val_adj < PADJ_THRESH & sign * d$avg_log2FC > FC_THRESH]
+
+venn2 <- function(a, b, labels, title, fills = c("#00B2B2", "#F8766D")) {
+  n  <- c(length(setdiff(a, b)), length(intersect(a, b)), length(setdiff(b, a)))
+  circ <- function(x0, id) data.frame(id = id, x = x0 + cos(seq(0, 2 * pi, length.out = 200)),
+                                      y = sin(seq(0, 2 * pi, length.out = 200)))
+  ggplot() +
+    geom_polygon(data = rbind(circ(-0.5, "a"), circ(0.5, "b")),
+                 aes(x, y, fill = id), alpha = 0.6, colour = "black", linewidth = 0.6) +
+    scale_fill_manual(values = setNames(fills, c("a", "b")), guide = "none") +
+    annotate("text", x = c(-0.95, 0, 0.95), y = 0.05, label = n, fontface = "bold", size = 4) +
+    annotate("text", x = c(-0.95, 0, 0.95), y = -0.15, size = 2.5,
+             label = sprintf("(%.1f%%)", 100 * n / sum(n))) +
+    annotate("text", x = c(-0.6, 0.6), y = 1.2, label = labels, size = 4.5) +
+    labs(caption = title) +
+    coord_fixed(clip = "off") + theme_void() +
+    theme(plot.caption = element_text(hjust = 0.5, size = 11),
+          plot.margin = margin(15, 5, 5, 5))
+}
+
+venn_sets <- list(
+  up   = list(CTL = sig_genes(deg_ctl, 1),  ALS = sig_genes(deg, 1)),
+  down = list(CTL = sig_genes(deg_ctl, -1), ALS = sig_genes(deg, -1)))
+p_venn <- venn2(venn_sets$up$CTL, venn_sets$up$ALS, c("CTL-up", "ALS-up"),
+                expression(Upregulated~DEGs~"in"~italic(SPP1)^high~microglia)) /
+          venn2(venn_sets$down$CTL, venn_sets$down$ALS, c("CTL-down", "ALS-down"),
+                expression(Downregulated~DEGs~"in"~italic(SPP1)^high~microglia))
+p_venn
+save_tiff(p_venn, paste0(PREFIX, "_Venn_ALS_vs_CTL.tiff"), width = 4, height = 6.5)
+
+# gene lists per Venn region
+venn_tbl <- bind_rows(lapply(names(venn_sets), function(dir) {
+  s <- venn_sets[[dir]]
+  bind_rows(data.frame(direction = dir, region = "CTL only", gene = setdiff(s$CTL, s$ALS)),
+            data.frame(direction = dir, region = "shared",   gene = intersect(s$CTL, s$ALS)),
+            data.frame(direction = dir, region = "ALS only", gene = setdiff(s$ALS, s$CTL)))
+}))
+count(venn_tbl, direction, region) %>% kable()
+save_csv(venn_tbl, paste0(PREFIX, "_Venn_ALS_vs_CTL_genes.csv"))
+```
+
+# 3. ID mapping
+
+```{r id-mapping}
+id_map <- bitr(deg$gene, fromType = "SYMBOL", toType = "ENTREZID", OrgDb = org.Hs.eg.db) %>%
+  distinct(SYMBOL, .keep_all = TRUE)          # keep 1 Entrez per symbol (avoid row duplication)
+deg <- deg %>% left_join(id_map, by = c("gene" = "SYMBOL"))
+cat("Mapped to Entrez:", sum(!is.na(deg$ENTREZID)), "/", nrow(deg), "\n")
+
+universe_entrez <- unique(na.omit(deg$ENTREZID))   # background = genes actually tested
+ora_universes <- list(tested = universe_entrez, genome = NULL)   # NULL = all annotated genes
+ORA_PLOT_BACKGROUND <- match.arg(ORA_PLOT_BACKGROUND, names(ora_universes))
+ora_universe <- ora_universes[[ORA_PLOT_BACKGROUND]]                # used by the plots / compareCluster
+ORA_PREFIX   <- paste0(PREFIX, "_bg-", ORA_PLOT_BACKGROUND)
+cat("Tested-gene background:", length(universe_entrez), "genes; plotted background:", ORA_PLOT_BACKGROUND, "\n")
+up_entrez   <- deg %>% filter(category == "Up",   !is.na(ENTREZID)) %>% pull(ENTREZID) %>% unique()
+down_entrez <- deg %>% filter(category == "Down", !is.na(ENTREZID)) %>% pull(ENTREZID) %>% unique()
+cat("Up (mapped):", length(up_entrez), " Down (mapped):", length(down_entrez), "\n")
+```
+
+# 4. Over-representation analysis (GO + KEGG)
+
+ORA is run with two backgrounds: `"tested"` = all genes in the DEG table, and `"genome"` = all
+annotated genes. Tables for the genome background are saved in the results folder (`_bg-genome`) and
+those for the tested-gene background, used as a sensitivity analysis, in its subfolder
+`sensitivity_test/` (`_bg-tested`). Only `ORA_PLOT_BACKGROUND` (default `"genome"`) is plotted in
+4.1–4.4. The genome background can favour gene sets that are generally expressed in microglia, so
+the table below compares the two.
+
+```{r ora}
+n_terms <- function(x) if (is.null(x)) 0 else nrow(as.data.frame(x))
+run_go <-function(genes, universe, ont = "BP") {
+  ego <- enrichGO(gene = genes, universe = universe, OrgDb = org.Hs.eg.db,
+                  keyType = "ENTREZID", ont = ont, pAdjustMethod = "BH",
+                  pvalueCutoff = ENRICH_PADJ, qvalueCutoff = 0.2, readable = TRUE)
+  ego_s <- if (!is.null(ego) && nrow(ego) > 0)
+    clusterProfiler::simplify(ego, cutoff = 0.7, by = "p.adjust", select_fun = min, measure = "Wang")
+  else ego
+  list(full = ego, simple = ego_s)
+}
+# All three GO ontologies (BP/CC/MF), each simplified separately (simplify() needs one ontology);
+# BP is reused from run_go() to avoid running it twice. Returns one table with an ONTOLOGY column.
+run_go_all <- function(genes, universe, bp) {
+  res <- list(BP = bp$simple,
+              CC = run_go(genes, universe, "CC")$simple,
+              MF = run_go(genes, universe, "MF")$simple)
+  bind_rows(lapply(names(res), function(o)
+    if (n_terms(res[[o]]) > 0) as.data.frame(res[[o]]) %>% mutate(ONTOLOGY = o, .before = 1)))
+}
+run_kegg <- function(genes, universe) {
+  tryCatch({
+    ek <- enrichKEGG(gene = genes, universe = universe, organism = "hsa",
+                     pAdjustMethod = "BH", pvalueCutoff = ENRICH_PADJ, qvalueCutoff = 0.2)
+    if (!is.null(ek)) ek <- setReadable(ek, OrgDb = org.Hs.eg.db, keyType = "ENTREZID")
+    ek
+  }, error = function(e) { message("KEGG failed (needs internet): ", conditionMessage(e)); NULL })
+}
+
+# checkpoint: rerun only if the DEG lists, background or cut-offs changed
+ora_key <- list(up = sort(up_entrez), down = sort(down_entrez), tested = sort(universe_entrez),
+                cutoffs = c(FC_THRESH, PADJ_THRESH, pvalue = ENRICH_PADJ, qvalue = 0.2, simplify = 0.7))
+ora_all <- cached("ORA", ora_key, valid = function(v) all(sapply(v, function(r) !is.null(r$kegg_up) && !is.null(r$kegg_down))), {
+  res_all <- lapply(names(ora_universes), function(bg) {
+    u   <- ora_universes[[bg]]
+    res <- list(go_up   = run_go(up_entrez, u),     go_down   = run_go(down_entrez, u),
+                kegg_up = run_kegg(up_entrez, u),   kegg_down = run_kegg(down_entrez, u))
+    res$go_up_all   <- run_go_all(up_entrez,   u, res$go_up)
+    res$go_down_all <- run_go_all(down_entrez, u, res$go_down)
+    res
+  })
+  setNames(res_all, names(ora_universes))
+})
+
+for (bg in names(ora_all)) {
+  res <- ora_all[[bg]]
+  pre <- paste0(if (bg == "tested") paste0(SENS_DIR, "/"), PREFIX, "_bg-", bg)   # bg-tested -> subfolder
+  save_csv(res$go_up_all,   paste0(pre, "_ORA_GO_ALL_up_simplified.csv"))
+  save_csv(res$go_down_all, paste0(pre, "_ORA_GO_ALL_down_simplified.csv"))
+  save_csv(as.data.frame(res$go_up$full),     paste0(pre, "_ORA_GO_BP_up.csv"))
+  save_csv(as.data.frame(res$go_down$full),   paste0(pre, "_ORA_GO_BP_down.csv"))
+  save_csv(as.data.frame(res$go_up$simple),   paste0(pre, "_ORA_GO_BP_up_simplified.csv"))
+  save_csv(as.data.frame(res$go_down$simple), paste0(pre, "_ORA_GO_BP_down_simplified.csv"))
+  if (!is.null(res$kegg_up))   save_csv(as.data.frame(res$kegg_up),   paste0(pre, "_ORA_KEGG_up.csv"))
+  if (!is.null(res$kegg_down)) save_csv(as.data.frame(res$kegg_down), paste0(pre, "_ORA_KEGG_down.csv"))
+}
+
+sapply(ora_all, function(r) c(
+  `GO BP up` = n_terms(r$go_up$full),     `GO BP up (simplified)`   = n_terms(r$go_up$simple),
+  `GO BP down` = n_terms(r$go_down$full), `GO BP down (simplified)` = n_terms(r$go_down$simple),
+  `GO BP/CC/MF up (simplified)`   = n_terms(r$go_up_all),
+  `GO BP/CC/MF down (simplified)` = n_terms(r$go_down_all),
+  `KEGG up` = n_terms(r$kegg_up),         `KEGG down` = n_terms(r$kegg_down))) %>%
+  kable(caption = paste0("Significant terms (padj < ", ENRICH_PADJ, ") per background"))
+
+# objects used by the plots below
+go_up     <- ora_all[[ORA_PLOT_BACKGROUND]]$go_up
+go_down   <- ora_all[[ORA_PLOT_BACKGROUND]]$go_down
+go_up_all   <- ora_all[[ORA_PLOT_BACKGROUND]]$go_up_all
+go_down_all <- ora_all[[ORA_PLOT_BACKGROUND]]$go_down_all
+kegg_up  <- ora_all[[ORA_PLOT_BACKGROUND]]$kegg_up
+kegg_down <- ora_all[[ORA_PLOT_BACKGROUND]]$kegg_down
+```
+
+## 4.1 Dot plots
+
+```{r ora-dotplots, fig.width=8, fig.height=5}
+ora_dot <- function(x, title) {
+  if (n_terms(x) == 0) return(NULL)
+  dotplot(x, showCategory = N_SHOW, label_format = 45) + ggtitle(title) + small_theme
+}
+ora_plots <- list(
+  GO_up     = ora_dot(go_up$simple,   "GO BP: up in SPP1-high microglia"),
+  GO_down   = ora_dot(go_down$simple, "GO BP: down in SPP1-high microglia"),
+  KEGG_up   = ora_dot(kegg_up,        "KEGG: up in SPP1-high microglia"),
+  KEGG_down = ora_dot(kegg_down,      "KEGG: down in SPP1-high microglia")
+)
+ora_plots <- Filter(Negate(is.null), ora_plots)
+for (nm in names(ora_plots)) {
+  print(ora_plots[[nm]])
+  save_tiff(ora_plots[[nm]], paste0(ORA_PREFIX, "_ORA_", nm, "_dotplot.tiff"))
+}
+pdf(file.path(out_dir, paste0(ORA_PREFIX, "_ORA_dotplots.pdf")), width = 8, height = 5)
+invisible(lapply(ora_plots, print)); dev.off()
+```
+
+## 4.2 Merged GO + KEGG bubble plots (top 5 each)
+
+One bubble plot per direction: top 5 GO terms from all three ontologies (BP, CC, MF; each
+simplified separately) + top 5 KEGG pathways, ranked by padj and faceted by source. The GO
+ontology is shown in brackets after each term. Colour is on a log scale because GO and KEGG padj
+differ by orders of magnitude. Portrait layout (width:height ≈ 1:2); full term names are wrapped
+onto a new line every ~`LABEL_WRAP` (24) characters. Saved as TIFF, PNG and PDF.
+
+```{r ora-merged, fig.width=4.5, fig.height=9}
+N_MERGED   <- 5   # terms shown per source (GO / KEGG)
+LABEL_WRAP <- 24   # characters per line of a term label
+MERGED_W   <- 4.5; MERGED_H <- 9   # inches
+top_terms <- function(x, source, n = N_MERGED, exclude = character(0)) {
+  if (n_terms(x) == 0) return(NULL)
+  as.data.frame(x) %>%
+    filter(!ID %in% exclude) %>%
+    slice_min(p.adjust, n = n, with_ties = FALSE) %>%
+    mutate(source = source,
+           ONTOLOGY = if ("ONTOLOGY" %in% names(.)) ONTOLOGY else NA_character_,
+           GeneRatio = sapply(strsplit(GeneRatio, "/"), function(r) as.numeric(r[1]) / as.numeric(r[2]))) %>%
+    dplyr::select(source, ONTOLOGY, ID, Description, GeneRatio, Count, p.adjust)
+}
+save_fig <- function(p, base, width, height) {   # TIFF + PNG + PDF
+  save_tiff(p, paste0(base, ".tiff"), width = width, height = height)
+  ggsave(file.path(out_dir, paste0(base, ".png")), p, width = width, height = height, dpi = 300, bg = "white")
+  ggsave(file.path(out_dir, paste0(base, ".pdf")), p, width = width, height = height,
+         device = if (capabilities("cairo")) cairo_pdf else "pdf")
+}
+merged_bubble <- function(go, kegg, title, exclude = character(0)) {
+  df <- bind_rows(top_terms(go, "GO", exclude = exclude), top_terms(kegg, "KEGG", exclude = exclude))
+  if (nrow(df) == 0) return(NULL)
+  df <- df %>%
+    mutate(source = factor(source, levels = c("GO", "KEGG")),
+           label  = stringr::str_wrap(paste0(Description,
+                                             ifelse(is.na(ONTOLOGY), "", paste0(" (", ONTOLOGY, ")"))),
+                                      LABEL_WRAP),
+           ID     = factor(ID, levels = ID[order(GeneRatio)]))   # highest ratio on top
+  ggplot(df, aes(GeneRatio, ID, size = Count, colour = p.adjust)) +
+    scale_y_discrete(labels = setNames(df$label, df$ID)) +
+    geom_point() +
+    scale_colour_gradient(low = "#E05A5A", high = "#3E7CC0", trans = "log10",
+                          breaks = scales::breaks_log(4)) +
+    scale_size(range = c(2.5, 8), breaks = scales::breaks_pretty(3)) +
+    scale_x_continuous(expand = expansion(mult = 0.15)) +
+    facet_grid(source ~ ., scales = "free_y", space = "free_y") +
+    labs(title = title, x = "GeneRatio", y = NULL,
+         caption = paste0("Background: ", ifelse(ORA_PLOT_BACKGROUND == "tested",
+                                                 "genes tested in DEG table", "all annotated genes"),
+                          if (length(exclude) > 0) "\nSelected terms; see exclusion list" else "")) +
+    theme_bw(base_size = 12) +
+    guides(size   = guide_legend(title.position = "top", nrow = 1, order = 1),
+           colour = guide_colourbar(title.position = "top", reverse = TRUE, order = 2,
+                                    barwidth = unit(4, "cm"), barheight = unit(0.3, "cm"))) +
+    theme(axis.text.y      = element_text(size = 11, colour = "black", lineheight = 0.75),
+          axis.text.x      = element_text(size = 10),
+          axis.title       = element_text(size = 12),
+          plot.title       = element_text(size = 13, face = "bold", hjust = 0.5),
+          strip.text.y     = element_text(size = 11, face = "bold"),
+          strip.background = element_rect(fill = "grey92"),
+          legend.position  = "bottom", legend.box = "vertical",
+          legend.text      = element_text(size = 8), legend.title = element_text(size = 9),
+          legend.margin    = margin(0, 2, 0, 2), legend.box.spacing = unit(2, "pt"),
+          plot.caption     = element_text(size = 8))
+}
+p_merged_up   <- merged_bubble(go_up_all,   kegg_up,   "Upregulated in ALS\nSPP1-high microglia")
+p_merged_down <- merged_bubble(go_down_all, kegg_down, "Downregulated in ALS\nSPP1-high microglia")
+for (nm in c("up", "down")) {
+  p <- get(paste0("p_merged_", nm))
+  if (is.null(p)) next
+  print(p)
+  save_fig(p, paste0(ORA_PREFIX, "_ORA_GO_KEGG_merged_", nm), width = MERGED_W, height = MERGED_H)
+}
+save_csv(bind_rows(
+  bind_rows(top_terms(go_up_all, "GO"),   top_terms(kegg_up, "KEGG"))   %>% mutate(direction = "up"),
+  bind_rows(top_terms(go_down_all, "GO"), top_terms(kegg_down, "KEGG")) %>% mutate(direction = "down")),
+  paste0(ORA_PREFIX, "_ORA_GO_KEGG_merged_top", N_MERGED, ".csv"))
+```
+
+### 4.2.1 Selected terms (terms unrelated to microglia omitted)
+
+`EXCLUDE_TERMS` lists the terms omitted from these plots, with the reason; the next-ranked
+significant term is shown instead. Terms were selected after the statistical analysis: padj values
+come from the full analysis, and the complete CSVs and the plots in 4.2 are unaffected. Only
+significant terms (padj < `ENRICH_PADJ`) are shown, so a panel may contain fewer than `N_MERGED` terms.
+
+```{r ora-merged-curated, fig.width=4.5, fig.height=9}
+EXCLUDE_TERMS <- tribble(
+  ~direction, ~ID,          ~reason,
+  # --- Up
+  "up",   "GO:0051235", "unspecific (maintenance of location)",
+  "up",   "GO:0030595", "duplicate of chemotaxis",
+  "up",   "hsa05163",   "disease name (Human cytomegalovirus infection)",
+  "up",   "hsa05417",   "disease name (Lipid and atherosclerosis)",
+  "up",   "hsa04613",   "other cell type (Neutrophil extracellular trap formation)",
+  # --- Down
+  "down", "GO:0046651", "other cell type (lymphocyte proliferation)",
+  "down", "GO:0050670", "other cell type (regulation of lymphocyte proliferation)",
+  "down", "GO:0032944", "duplicate of mononuclear cell proliferation",
+  "down", "GO:0097306", "unrelated (cellular response to alcohol)",
+  "down", "hsa05152",   "disease name (Tuberculosis)",
+  "down", "hsa05140",   "disease name (Leishmaniasis)",
+  "down", "hsa04211",   "unrelated (Longevity regulating pathway)",
+  "down", "hsa04213",   "unrelated (Longevity regulating pathway - multiple species)",
+  "down", "hsa01521",   "cancer drug (EGFR tyrosine kinase inhibitor resistance)",
+  "down", "hsa01522",   "cancer drug (Endocrine resistance)",
+  "down", "hsa05205",   "cancer (Proteoglycans in cancer)"
+)
+N_NEXT <- 6   # how many further terms to list as "next in line"
+
+ora_sets <- list(up   = list(GO = go_up_all,   KEGG = kegg_up),
+                 down = list(GO = go_down_all, KEGG = kegg_down))
+titles   <- c(up = "Upregulated in ALS\nSPP1-high microglia", down = "Downregulated in ALS\nSPP1-high microglia")
+
+# rank and status of every term that is plotted, excluded, or next in line
+curated_status <- bind_rows(lapply(names(ora_sets), function(d) {
+  ex <- EXCLUDE_TERMS %>% filter(direction == d)
+  bind_rows(lapply(names(ora_sets[[d]]), function(s) {
+    res <- top_terms(ora_sets[[d]][[s]], s, n = Inf)
+    if (is.null(res)) return(NULL)
+    res %>%
+      mutate(direction = d, rank = row_number(), reason = ex$reason[match(ID, ex$ID)],
+             kept_rank = ifelse(is.na(reason), cumsum(is.na(reason)), NA),
+             status = case_when(!is.na(reason) ~ "excluded", kept_rank <= N_MERGED ~ "plotted",
+                                kept_rank <= N_MERGED + N_NEXT ~ "next in line"))
+  }))
+})) %>%
+  filter(!is.na(status)) %>%
+  dplyr::select(direction, source, rank, status, ONTOLOGY, ID, Description, Count, p.adjust, reason)
+
+not_found <- setdiff(paste(EXCLUDE_TERMS$direction, EXCLUDE_TERMS$ID),
+                     paste(curated_status$direction, curated_status$ID))
+if (length(not_found) > 0) warning("EXCLUDE_TERMS not among the significant terms: ", paste(not_found, collapse = ", "))
+
+for (d in names(ora_sets)) {
+  p <- merged_bubble(ora_sets[[d]]$GO, ora_sets[[d]]$KEGG, titles[[d]],
+                     exclude = EXCLUDE_TERMS$ID[EXCLUDE_TERMS$direction == d])
+  if (is.null(p)) next
+  print(p)
+  save_fig(p, paste0(ORA_PREFIX, "_ORA_GO_KEGG_merged_curated_", d), width = MERGED_W, height = MERGED_H)
+}
+save_csv(curated_status, paste0(ORA_PREFIX, "_ORA_GO_KEGG_merged_curated_terms.csv"))
+curated_status %>% mutate(p.adjust = signif(p.adjust, 2), reason = coalesce(reason, "")) %>%
+  kable(caption = "Curated plots: plotted, excluded and next-in-line terms (rank = rank before exclusion)")
+```
+
+### 4.2.2 Autophagy (KEGG, down) in both backgrounds
+
+The DEGs are identical in both analyses; only the comparison set changes.
+
+```{r autophagy-check}
+bind_rows(lapply(names(ora_all), function(bg) {
+  k <- ora_all[[bg]]$kegg_down
+  if (is.null(k)) return(NULL)
+  k@result %>% arrange(pvalue) %>%
+    mutate(background = bg, rank = row_number()) %>%
+    filter(ID == "hsa04140") %>%
+    dplyr::select(background, rank, Description, GeneRatio, BgRatio, pvalue, p.adjust, geneID)
+})) %>%
+  kable(digits = 4, row.names = FALSE, caption = "KEGG 'Autophagy - animal' among genes down in SPP1-high microglia")
+```
+
+## 4.3 Up vs down side by side
+
+```{r ora-compare, fig.width=10, fig.height=7}
+cmp_go <- cached("compareCluster", c(ora_key, bg = ORA_PLOT_BACKGROUND), {
+  cmp <- compareCluster(list(Up = up_entrez, Down = down_entrez), fun = "enrichGO",
+                        universe = ora_universe, OrgDb = org.Hs.eg.db, ont = "BP",
+                        pvalueCutoff = ENRICH_PADJ, qvalueCutoff = 0.2, readable = TRUE)
+  clusterProfiler::simplify(cmp, cutoff = 0.7, by = "p.adjust", select_fun = min)
+})
+p_cmp <- dotplot(cmp_go, showCategory = 8, label_format = 50) +
+  ggtitle("GO BP: SPP1-high vs SPP1-low (simplified)") + small_theme
+p_cmp
+save_tiff(p_cmp, paste0(ORA_PREFIX, "_ORA_GO_compare_up_down.tiff"), width = 9, height = 7)
+```
+
+## 4.4 Gene–term networks
+
+```{r cnet, fig.width=10, fig.height=8}
+fc_vec <- setNames(deg$avg_log2FC, deg$gene)
+for (dir in c("up", "down")) {
+  x <- if (dir == "up") go_up$simple else go_down$simple
+  if (n_terms(x) == 0) next
+  p <- cnetplot(x, showCategory = 6, foldChange = fc_vec, node_label = "all") +
+    scale_colour_gradient2(name = "log2FC", low = "#4575B4", mid = "white", high = "#D73027") +
+    ggtitle(paste0("Gene–GO network (", dir, " in SPP1-high)"))
+  print(p)
+  save_tiff(p, paste0(ORA_PREFIX, "_ORA_GO_", dir, "_cnet.tiff"), width = 10, height = 8)
+}
+```
+
+# 5. Expression of selected genes
+
+```{r gene-groups}
+gene_groups <- list(
+  "MHC-II (HLA-DR)"        = c("HLA-DRA", "HLA-DRB1", "HLA-DRB5"),
+  "MHC-II (HLA-DP)"        = c("HLA-DPA1", "HLA-DPB1"),
+  "MHC-II (HLA-DQ)"        = c("HLA-DQA1", "HLA-DQA2", "HLA-DQB1", "HLA-DQB2"),
+  "MHC-II (DM/DO)"         = c("HLA-DMA", "HLA-DMB", "HLA-DOA", "HLA-DOB"),
+  "MHC-II regulators"      = c("CIITA", "CD74", "CTSS", "RFX5", "RFXANK", "NLRC5"),
+  "Co-stimulation"         = c("CD86", "CD80", "CD40"),
+  "MHC-I"                  = c("HLA-A", "HLA-B", "HLA-C", "HLA-E", "HLA-F", "B2M"),
+  "Pan-microglia/myeloid"  = c("AIF1", "CSF1R", "PTPRC", "ITGAM", "CD14", "C1QA", "C1QB",
+                               "TYROBP", "CD68", "CX3CR1", "TREM2", "APOE"),
+  "Homeostatic microglia"  = c("P2RY12", "TMEM119", "SALL1", "HEXB", "GPR34", "OLFML3"),
+  "BAM/macrophage"         = c("CD163", "MRC1", "LYVE1", "F13A1", "SIGLEC1", "MS4A7")
+)
+gene_tbl <- stack(gene_groups) %>% setNames(c("gene", "group")) %>%
+  mutate(group = factor(group, levels = names(gene_groups)))
+
+```
+
+## 5.1 Bar plot of individual genes of interest
+
+Bar = log2FC, fill = -log10(adjusted p), capped at `FILL_CAP`. Adjusted p: `*` < 0.05, `**` < 0.01, `***` < 0.001.
+
+```{r goi-barplot, fig.width=6.5, fig.height=12}
+FILL_CAP <- 50   # -log10(padj) above this gets the darkest colour
+
+goi_tbl <- gene_tbl %>% mutate(group = factor(group, levels = unique(group)))
+
+df_goi <- goi_tbl %>%
+  left_join(deg %>% dplyr::select(gene, avg_log2FC, p_val_adj), by = "gene") %>%
+  filter(!is.na(avg_log2FC)) %>%
+  mutate(neglog10_p = pmin(-log10(pmax(p_val_adj, 1e-300)), FILL_CAP),
+         signif = case_when(p_val_adj < 0.001 ~ "***", p_val_adj < 0.01 ~ "**",
+                            p_val_adj < 0.05 ~ "*", TRUE ~ ""),
+         gene = factor(gene, levels = rev(unique(gene))))   # preserve list order
+cat("Genes of interest not in DEG table:",
+    paste(setdiff(goi_tbl$gene, df_goi$gene), collapse = ", "), "\n")
+
+p_goi <- ggplot(df_goi, aes(avg_log2FC, gene, fill = neglog10_p)) +
+  geom_col(colour = "black", width = 0.75) +
+  geom_text(aes(label = signif, hjust = ifelse(avg_log2FC > 0, -0.2, 1.2)),
+            size = 4, vjust = 0.75) +
+  geom_vline(xintercept = 0) +
+  scale_fill_gradient(name = "-log10(adj p)", low = "white", high = "#F7776E",
+                      limits = c(0, FILL_CAP), breaks = c(0, 10, 25, FILL_CAP),
+                      labels = c("0", "10", "25", paste0("≥", FILL_CAP))) +
+  scale_x_continuous(expand = expansion(mult = 0.15)) +
+  facet_grid(group ~ ., scales = "free_y", space = "free_y") +
+  labs(x = "Log2FC (SPP1-high / SPP1-low)", y = NULL) +
+  theme_minimal(base_size = 14) +
+  theme(axis.text    = element_text(size = 10, face = "bold"),
+        axis.title   = element_text(size = 14),
+        legend.text  = element_text(size = 10),
+        legend.title = element_text(size = 10),
+        strip.text.y = element_text(angle = 0, hjust = 0, size = 9, face = "bold"))
+p_goi
+save_tiff(p_goi, paste0(PREFIX, "_Genelist_barplot.tiff"), width = 6.5, height = 12)
+save_csv(df_goi, paste0(PREFIX, "_Genelist_barplot_data.csv"))
+```
+
+## 5.2 Functional gene panel (Fig. 3H, two columns)
+
+Representative genes from enriched GO/KEGG terms and established microglial markers, grouped by
+function. Genes are shown irrespective of significance; * = adjusted p < 0.05. Colour is capped at
+`FILL_CAP` as in 5.1.
+
+```{r gene-panel, fig.width=9, fig.height=9.5}
+panel_groups <- list(
+  left = list(
+    "Homeostatic\nmarkers"      = c("P2RY12", "TMEM119", "CX3CR1", "CSF1R", "SALL1", "HEXB",
+                                    "TGFBR1", "C1QA", "C1QB"),
+    "Adhesion &\nmigration"     = c("ITGAV", "ITGB3", "ITGA9", "ITGB2", "ITGAM", "ITGA4", "CD44",
+                                    "PTK2", "LYN", "CCR1", "CXCR4"),
+    "Phagocytosis"              = c("FCGR1A", "FCGR3A", "SLC11A1", "CD68", "TREM2", "GAS6",
+                                    "CLEC7A", "AXL", "MERTK", "LGALS3", "GPNMB", "MSR1"),
+    "Antigen\npresentation"     = c("CIITA", "HLA-DRB1", "HLA-DQA1", "HLA-DMB", "CD86", "CTSS"),
+    "Hypoxia &\nglycolysis"     = c("HIF1A", "VEGFA", "SLC2A3", "HK2", "PGK1", "LDHA")),
+  right = list(
+    "Inflammatory\nmediators"   = c("IL1B", "IL1A", "OSM", "C3", "C5AR1", "SOCS3", "CD83",
+                                    "NFKBIA", "TNFAIP3"),
+    "Toll-like\nreceptors"      = c("TLR1", "TLR2", "TLR3", "TLR4", "TLR6", "TLR10", "CD14", "IRAK3"),
+    "Lipid\nmetabolism"         = c("APOE", "LPL", "ABCA1", "ABCG1", "NR1H3", "CH25H", "FABP5",
+                                    "SREBF1", "ACSL1"),
+    "Autophagy"                 = c("ATG7", "ATG14", "ATG16L2", "RB1CC1", "DAPK1", "SQSTM1",
+                                    "WIPI1", "STX7", "UVRAG", "FOXO1", "FOXO3"),
+    "ER stress /\nUPR"          = c("HSPA5", "HSP90B1", "CALR", "PDIA3", "XBP1")))
+
+panel_df <- bind_rows(lapply(names(panel_groups), function(col)
+  stack(panel_groups[[col]]) %>% setNames(c("gene", "group")) %>% mutate(column = col))) %>%
+  mutate(group = as.character(group)) %>%
+  left_join(deg %>% dplyr::select(gene, avg_log2FC, p_val_adj), by = "gene")
+cat("Panel genes not in DEG table:", paste(panel_df$gene[is.na(panel_df$avg_log2FC)], collapse = ", "), "\n")
+panel_df <- panel_df %>%
+  filter(!is.na(avg_log2FC)) %>%
+  mutate(neglog10_p = pmin(-log10(pmax(p_val_adj, 1e-300)), FILL_CAP),
+         signif = ifelse(p_val_adj < PADJ_THRESH, "*", ""))
+
+x_lim <- c(-1, 1) * ceiling(max(abs(panel_df$avg_log2FC)))   # same x-axis in both columns
+panel_col <- function(col) {
+  d <- panel_df %>% filter(column == col) %>%
+    mutate(group = factor(group, levels = names(panel_groups[[col]])),
+           gene  = factor(gene, levels = rev(unique(gene))))
+  ggplot(d, aes(avg_log2FC, gene, fill = neglog10_p)) +
+    geom_col(colour = "black", width = 0.75, linewidth = 0.3) +
+    geom_text(aes(label = signif, hjust = ifelse(avg_log2FC > 0, -0.3, 1.3)), size = 3.5, vjust = 0.75) +
+    geom_vline(xintercept = 0, linewidth = 0.3) +
+    scale_fill_gradient(name = "-log10(adj p)", low = "white", high = "#F7776E",
+                        limits = c(0, FILL_CAP), breaks = c(0, 10, 25, FILL_CAP),
+                        labels = c("0", "10", "25", paste0("≥", FILL_CAP))) +
+    scale_x_continuous(limits = x_lim * 1.1, breaks = seq(x_lim[1], x_lim[2], 1)) +
+    facet_grid(group ~ ., scales = "free_y", space = "free_y", switch = "y") +
+    labs(x = expression(italic(SPP1)^low ~~~~ "Log2FC" ~~~~ italic(SPP1)^high), y = NULL) +
+    theme_minimal(base_size = 11) +
+    theme(axis.text.y      = element_text(size = 8.5, face = "bold"),
+          axis.text.x      = element_text(size = 9, face = "bold"),
+          strip.placement  = "outside",
+          strip.text.y.left = element_text(angle = 90, size = 9, face = "bold"),
+          strip.background = element_rect(fill = "grey95", colour = NA),
+          panel.spacing.y  = unit(4, "pt"),
+          panel.grid.minor = element_blank())
+}
+p_panel <- (panel_col("left") | panel_col("right")) + plot_layout(guides = "collect")
+p_panel
+save_tiff(p_panel, paste0(PREFIX, "_Fig3H_gene_panel_2col.tiff"), width = 9, height = 9.5)
+save_csv(panel_df, paste0(PREFIX, "_Fig3H_gene_panel_2col_data.csv"))
+```
+
+# 6. Version information
+
+```{r version-info}
+cat(R.version.string, "| rendered", format(Sys.time(), "%Y-%m-%d %H:%M"), "\n")
+
+pkgs <- c("clusterProfiler", "enrichplot", "DOSE", "org.Hs.eg.db", "GO.db",
+          "dplyr", "ggplot2", "ggrepel", "patchwork", "knitr", "rmarkdown")
+data.frame(package = pkgs,
+           version = sapply(pkgs, function(p)
+             tryCatch(as.character(packageVersion(p)), error = function(e) "not installed"))) %>%
+  kable(row.names = FALSE)
+
+# Annotation snapshots: GO/Entrez come with the installed Bioconductor packages;
+# KEGG is downloaded live by enrichKEGG, so record the KEGG pathway DB date at render time
+annot <- org.Hs.eg.db::org.Hs.eg_dbInfo() %>%
+  filter(name %in% c("EGSOURCEDATE", "GOEGSOURCEDATE")) %>%
+  mutate(name = recode(name, EGSOURCEDATE   = "Entrez Gene (org.Hs.eg.db)",
+                             GOEGSOURCEDATE = "GO annotation (org.Hs.eg.db)"))
+kegg_date <- tryCatch({
+  x <- grep("^\\s*pathway\\s", readLines("https://rest.kegg.jp/info/kegg", warn = FALSE), value = TRUE)
+  paste("last update", sub(".*\\s(\\S+)$", "\\1", x[1]))
+}, error = function(e) "unavailable (no internet)")
+bind_rows(annot, data.frame(name = "KEGG pathway (online)", value = kegg_date)) %>%
+  kable(col.names = c("source", "version / date"))
+```
+
+```{r session-info}
+sessionInfo()
+```
